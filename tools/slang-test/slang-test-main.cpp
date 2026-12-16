@@ -2795,6 +2795,82 @@ TestResult runLanguageServerTest(TestContext* context, TestInput& input)
         return TestResult::Fail;
     }
 
+    StringBuilder actualOutputSB;
+
+    if (input.testOptions->commandOptions.containsKey("null-config-response"))
+    {
+        // Emulate an editor (such as Zed) that has no `slang.*` settings: after `initialized` the
+        // server pulls its configuration, and LSP requires the client to answer `null` for every
+        // section that has no configured value.
+        if (SLANG_FAILED(connection->sendCall(UnownedStringSlice("initialized"))))
+        {
+            return TestResult::Fail;
+        }
+        bool answeredConfigRequest = false;
+        while (!answeredConfigRequest)
+        {
+            if (SLANG_FAILED(connection->waitForResult(-1)))
+            {
+                return TestResult::Fail;
+            }
+            if (connection->getMessageType() != JSONRPCMessageType::Call)
+            {
+                continue;
+            }
+            JSONRPCCall call;
+            if (SLANG_FAILED(connection->getRPC(&call)))
+            {
+                return TestResult::Fail;
+            }
+            if (call.method == LanguageServerProtocol::ConfigurationParams::methodName)
+            {
+                auto container = connection->getContainer();
+                Index itemCount = 0;
+                if (call.params.getKind() == JSONValue::Kind::Object)
+                {
+                    for (auto& kv : container->getObject(call.params))
+                    {
+                        if (container->getStringFromKey(kv.key) == "items" &&
+                            kv.value.getKind() == JSONValue::Kind::Array)
+                        {
+                            itemCount = container->getArray(kv.value).getCount();
+                            break;
+                        }
+                    }
+                }
+                List<JSONValue> nullValues;
+                for (Index i = 0; i < itemCount; ++i)
+                {
+                    nullValues.add(JSONValue::makeNull());
+                }
+                JSONValue configResult =
+                    container->createArray(nullValues.getBuffer(), nullValues.getCount());
+                if (SLANG_FAILED(connection->sendResult(&configResult, call.id)))
+                {
+                    return TestResult::Fail;
+                }
+                answeredConfigRequest = true;
+            }
+            else
+            {
+                connection->sendNullResult(call.id);
+            }
+        }
+        // Configuration changes ask the client to refresh semantic tokens and inlay hints. An
+        // all-null response leaves every setting at its default so no refresh follows, but drain
+        // any server-initiated call that does arrive before reading later responses.
+        while (SLANG_SUCCEEDED(connection->waitForResult(1000)) &&
+               connection->getMessageType() == JSONRPCMessageType::Call)
+        {
+            JSONRPCCall refreshCall;
+            if (SLANG_FAILED(connection->getRPC(&refreshCall)))
+            {
+                return TestResult::Fail;
+            }
+        }
+        actualOutputSB << "--------\nconfiguration response: all null\n";
+    }
+
     // Configuration changes ask the client to refresh semantic tokens and inlay hints. Drain
     // those requests before reading the response to a subsequent completion request.
     auto sendConfig = [&](const char* key, JSONValue value) -> SlangResult
@@ -2874,7 +2950,6 @@ TestResult runLanguageServerTest(TestContext* context, TestInput& input)
     List<UnownedStringSlice> lines;
     StringUtil::calcLines(testFileContent.getUnownedSlice(), lines);
 
-    StringBuilder actualOutputSB;
     auto parseLocation = [&](UnownedStringSlice text, Index startPos, Int& linePos, Int& colPos)
     {
         linePos = StringUtil::parseIntAndAdvancePos(text.trimStart(), startPos);
